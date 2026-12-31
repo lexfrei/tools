@@ -38,6 +38,10 @@ var (
 	getBytes        = []byte("get")
 	autoBytes       = []byte("auto")
 	oneBytes        = []byte("one")
+	scriptBytes     = []byte("/script")
+	iframeBytes     = []byte("/iframe")
+	noscriptBytes   = []byte("/noscript")
+	ltEscapedBytes  = []byte("&lt;")
 	inlineParams    = map[string]string{"inline": "1"}
 )
 
@@ -69,7 +73,7 @@ func Minify(m *minify.M, w io.Writer, r io.Reader, params map[string]string) err
 }
 
 // Minify minifies HTML data, it reads from r and writes to w.
-func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]string) error {
+func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, params map[string]string) error {
 	var rawTagHash Hash
 	var rawTagMediatype []byte
 
@@ -80,7 +84,8 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 	}
 
 	omitSpace := true // if true the next leading space is omitted
-	inPre, inTemplate := false, false
+	inPre, inTemplate, inNoscript := false, false, false
+	escapeHTML := params != nil && params["escape-html"] == "1"
 
 	attrMinifyBuffer := buffer.NewWriter(make([]byte, 0, 64))
 	attrByteBuffer := make([]byte, 0, 64)
@@ -268,10 +273,13 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 				inPre = t.TokenType == html.StartTagToken
 			} else if t.Hash == Template {
 				inTemplate = t.TokenType == html.StartTagToken
+			} else if t.Hash == Noscript {
+				inNoscript = t.TokenType == html.StartTagToken
 			}
 
 			// remove superfluous tags, except for html, head and body tags when KeepDocumentTags is set
-			if !hasAttributes && (!o.KeepDocumentTags && (t.Hash == Html || t.Hash == Head || t.Hash == Body) || t.Hash == Colgroup) {
+			// the body start tag cannot be omitted when the body starts with an element that the parser would put in the head
+			if !hasAttributes && (!o.KeepDocumentTags && (t.Hash == Html || t.Hash == Head || t.Hash == Body && (t.TokenType == html.EndTagToken || !startsWithHeadElement(tb))) || t.Hash == Colgroup) {
 				break
 			} else if t.TokenType == html.EndTagToken {
 				omitEndTag := false
@@ -423,6 +431,17 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 					} else {
 						val = parse.ReplaceEntities(val, EntitiesMap, nil)
 					}
+					if escapeHTML {
+						if lt := bytes.IndexByte(val, '<'); lt != -1 && (parse.EqualFold(val[lt+1:lt+1+len(scriptBytes)], scriptBytes) || parse.EqualFold(val[lt+1:lt+1+len(iframeBytes)], iframeBytes)) {
+							val = append(val[:lt+4], val[lt+1:]...)
+							copy(val[lt:], ltEscapedBytes)
+						}
+					} else if inNoscript {
+						if lt := bytes.IndexByte(val, '<'); lt != -1 && parse.EqualFold(val[lt+1:lt+1+len(noscriptBytes)], noscriptBytes) {
+							val = append(val[:lt+4], val[lt+1:]...)
+							copy(val[lt:], ltEscapedBytes)
+						}
+					}
 					if t.Traits != 0 {
 						if len(val) == 0 && (attr.Hash == Class ||
 							attr.Hash == Dir ||
@@ -546,5 +565,23 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 				}
 			}
 		}
+	}
+}
+
+// startsWithHeadElement returns true if the first element after the current body start tag is a meta, noscript, link,
+// script, style, or template element, which the parser would put in the head if the body start tag is omitted, see
+// https://html.spec.whatwg.org/multipage/syntax.html#optional-tags
+func startsWithHeadElement(tb *TokenBuffer) bool {
+	for i := 0; ; i++ {
+		next := tb.Peek(i)
+		if next.TokenType == html.StartTagCloseToken || next.TokenType == html.CommentToken || next.TokenType == html.TextToken && parse.IsAllWhitespace(next.Data) {
+			continue
+		} else if next.TokenType != html.StartTagToken {
+			return false
+		} else if (next.Hash == Script || next.Hash == Style) && tb.Peek(i+1).TokenType == html.StartTagCloseToken && tb.Peek(i+2).TokenType == html.EndTagToken {
+			i += 2 // empty script and style tags are removed
+			continue
+		}
+		return next.Hash == Meta || next.Hash == Noscript || next.Hash == Link || next.Hash == Script || next.Hash == Style || next.Hash == Template
 	}
 }
